@@ -13,6 +13,7 @@ import kotlin.math.roundToInt
 class GuidanceEngine {
 
     private val counters = HashMap<String, Int>()
+    @Volatile
     private var plan: ShotPlan? = null
 
     /** 人该站的竖线。第一次看清人之后锁定，避免人走到中间时目标来回跳。 */
@@ -296,14 +297,14 @@ class GuidanceEngine {
 
     private fun exposureText(plan: ShotPlan, face: Float?, bg: Float?, done: Boolean): String {
         if (done) return if (plan == ShotPlan.SILHOUETTE) "天空和人的明暗合适" else "脸的亮度合适"
-        if (plan == ShotPlan.SILHOUETTE) return "你把天空拍亮，人保持暗，然后点应用"
+        if (plan == ShotPlan.SILHOUETTE) return "正在按天空调节曝光，人保持暗"
         val f = face
         val b = bg
         if (f != null && b != null && f < 95f && b > f * 1.45f) {
             return "他站在逆光里，换到侧面让光照到脸上"
         }
-        if (f != null && f > 175f) return "你点应用，把脸的曝光减一点"
-        return "你点应用，把脸的曝光加一点"
+        if (f != null && f > 175f) return "正在把脸的曝光减一点"
+        return "正在把脸的曝光加一点"
     }
 
     private fun cutText(plan: ShotPlan, cutTop: Boolean, cutBottom: Boolean, done: Boolean): String {

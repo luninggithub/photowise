@@ -18,9 +18,14 @@ import androidx.camera.view.PreviewView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.zerone.photowise.camera.CameraController
+import com.zerone.photowise.camera.LookProcessor
 import com.zerone.photowise.guidance.Audience
+import com.zerone.photowise.guidance.AwbMode
+import com.zerone.photowise.guidance.BackgroundStats
 import com.zerone.photowise.guidance.GuidanceEngine
 import com.zerone.photowise.guidance.GuidanceState
+import com.zerone.photowise.guidance.SceneAdvice
+import com.zerone.photowise.guidance.SceneLook
 import com.zerone.photowise.guidance.ShotPlan
 import com.zerone.photowise.imu.MotionMonitor
 import com.zerone.photowise.inference.Lm
@@ -30,6 +35,8 @@ import com.zerone.photowise.perf.PerfMonitor
 import com.zerone.photowise.session.SessionStore
 import com.zerone.photowise.ui.OverlayView
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.sqrt
 
 /**
  * POC 主界面：验证「实时构图指导」最小闭环 + 采集 M0 验收指标。
@@ -78,6 +85,22 @@ class MainActivity : AppCompatActivity() {
     @Volatile
     private var bgLuma: Float? = null
 
+    @Volatile
+    private var lastAdvice: SceneAdvice? = null
+
+    private var pendingKey = ""
+    private var stableCount = 0
+    private var applyDueAt = 0L
+
+    @Volatile
+    private var appliedKey = ""
+
+    @Volatile
+    private var holdoffUntil = 0L
+
+    private var lastMeterX = -1f
+    private var lastMeterY = -1f
+
     private var lastPose: List<Lm>? = null
     private var lastState: GuidanceState? = null
     private var todoIds: List<String> = emptyList()
@@ -114,10 +137,15 @@ class MainActivity : AppCompatActivity() {
         btnShutter.setOnClickListener { capture() }
         btnReset.setOnClickListener {
             cameraController?.setZoom(1f)
-            cameraController?.setExposureIndex(0)
+            cameraController?.setScene(0, AwbMode.AUTO)
+            cameraController?.clearMetering()
+            appliedKey = ""
+            lastMeterX = -1f
+            lastMeterY = -1f
+            holdoffUntil = SystemClock.elapsedRealtime() + 2000
             engine.reset()
             session?.event("reset", lastState)
-            toast("已复位变焦与曝光")
+            toast("已复位变焦、曝光和色彩")
         }
         stylePlanButtons()
 
@@ -206,11 +234,128 @@ class MainActivity : AppCompatActivity() {
         runCatching {
             lumaCanvas.drawBitmap(src, null, android.graphics.Rect(0, 0, lumaW, lumaH), null)
             lumaBitmap.getPixels(lumaPixels, 0, lumaW, 0, 0, lumaW, lumaH)
-            val face = boxOf(pose, intArrayOf(0, 2, 5, 7, 8), 0.04f)
-            faceLuma = regionLuma(face, inside = true)
-            val body = boxOf(pose, null, 0f)
-            bgLuma = if (body == null) average(0, lumaPixels.size) else regionLuma(body, inside = false)
+            val faceBox = bounds(boxOf(pose, intArrayOf(0, 2, 5, 7, 8), 0.04f))
+            val bodyBox = bounds(boxOf(pose, null, 0f))
+            val faceAcc = Accum()
+            val bgAcc = Accum()
+            var y = 0
+            while (y < lumaH) {
+                var x = 0
+                val row = y * lumaW
+                while (x < lumaW) {
+                    val p = lumaPixels[row + x]
+                    if (faceBox != null && hit(faceBox, x, y)) consume(p, faceAcc)
+                    if (bodyBox == null || !hit(bodyBox, x, y)) consume(p, bgAcc)
+                    x += 2
+                }
+                y += 2
+            }
+            faceLuma = if (faceAcc.n == 0) null else faceAcc.luma.toFloat() / faceAcc.n
+            bgLuma = if (bgAcc.n == 0) null else bgAcc.luma.toFloat() / bgAcc.n
+            considerScene(statsOf(faceLuma, bgAcc), faceCenter(pose))
         }
+    }
+
+    private fun statsOf(face: Float?, bg: Accum): BackgroundStats {
+        if (bg.n == 0) return BackgroundStats(faceLuma = face)
+        val mean = bg.luma.toFloat() / bg.n
+        val variance = bg.lumaSq.toFloat() / bg.n - mean * mean
+        return BackgroundStats(
+            faceLuma = face,
+            bgLuma = mean,
+            bgStd = sqrt(variance.coerceAtLeast(0f)),
+            bgSat = bg.sat / bg.n,
+            bgWarm = bg.warm.toFloat() / bg.n,
+            bgGreen = bg.green.toFloat() / bg.n,
+            highlightRatio = bg.hi.toFloat() / bg.n
+        )
+    }
+
+    private fun considerScene(stats: BackgroundStats, face: Pair<Float, Float>?) {
+        val advice = SceneLook.advise(engine.currentPlan(), stats)
+        lastAdvice = advice
+        val key = advice.cameraKey()
+        val now = SystemClock.elapsedRealtime()
+        if (key != pendingKey) {
+            pendingKey = key
+            stableCount = 1
+            applyDueAt = now + SCENE_HOLD_MS
+        } else {
+            stableCount++
+        }
+        val cam = cameraController ?: return
+        if (!cam.isReady() || stableCount < SCENE_STABLE || now < applyDueAt || now < holdoffUntil) return
+
+        if (key != appliedKey) {
+            cam.setScene(advice.ev, advice.awb)
+            appliedKey = key
+            session?.event(
+                "scene",
+                lastState,
+                mapOf(
+                    "scene" to advice.kind.name,
+                    "ev" to advice.ev.toString(),
+                    "awb" to advice.awb.name,
+                    "contrast" to fmtKnob(advice.contrast),
+                    "saturation" to fmtKnob(advice.saturation),
+                    "brightness" to fmtKnob(advice.brightness)
+                )
+            )
+        }
+        val moved = face != null && (
+            lastMeterX < 0f ||
+                abs(face.first - lastMeterX) > 0.06f ||
+                abs(face.second - lastMeterY) > 0.06f
+            )
+        if (advice.meterOnFace && face != null && moved && cam.previewReady()) {
+            cam.meterFace(face.first, face.second)
+            lastMeterX = face.first
+            lastMeterY = face.second
+        }
+    }
+
+    private fun faceCenter(pose: List<Lm>?): Pair<Float, Float>? {
+        if (pose.isNullOrEmpty()) return null
+        var sx = 0f
+        var sy = 0f
+        var n = 0
+        for (i in intArrayOf(0, 2, 5, 7, 8)) {
+            val p = pose.getOrNull(i) ?: continue
+            if (p.visibility < 0.3f) continue
+            sx += p.x
+            sy += p.y
+            n++
+        }
+        if (n < 2) return null
+        return sx / n to sy / n
+    }
+
+    private fun bounds(box: FloatArray?): IntArray? {
+        if (box == null) return null
+        val l = (box[0] * lumaW).toInt().coerceIn(0, lumaW - 1)
+        val t = (box[1] * lumaH).toInt().coerceIn(0, lumaH - 1)
+        val r = (box[2] * lumaW).toInt().coerceIn(l + 1, lumaW)
+        val b = (box[3] * lumaH).toInt().coerceIn(t + 1, lumaH)
+        return intArrayOf(l, t, r, b)
+    }
+
+    private fun hit(box: IntArray, x: Int, y: Int): Boolean =
+        x in box[0] until box[2] && y in box[1] until box[3]
+
+    private fun consume(p: Int, acc: Accum) {
+        val r = (p shr 16) and 0xFF
+        val g = (p shr 8) and 0xFF
+        val b = p and 0xFF
+        val luma = (r * 299 + g * 587 + b * 114) / 1000
+        acc.n++
+        acc.luma += luma
+        acc.lumaSq += luma.toLong() * luma
+        val maxC = maxOf(r, g, b)
+        val minC = minOf(r, g, b)
+        if (maxC > 0) acc.sat += (maxC - minC).toFloat() / maxC
+        acc.warm += r - b
+        acc.green += g - (r + b) / 2
+        if (luma > 245) acc.hi++
     }
 
     private fun boxOf(pose: List<Lm>?, indices: IntArray?, pad: Float): FloatArray? {
@@ -237,44 +382,6 @@ class MainActivity : AppCompatActivity() {
             (maxX + pad).coerceIn(0f, 1f),
             (maxY + pad).coerceIn(0f, 1f)
         )
-    }
-
-    /** box 为归一化 left,top,right,bottom。inside=false 时统计框外像素，当作背景。 */
-    private fun regionLuma(box: FloatArray?, inside: Boolean): Float? {
-        if (box == null) return null
-        val l = (box[0] * lumaW).toInt().coerceIn(0, lumaW - 1)
-        val t = (box[1] * lumaH).toInt().coerceIn(0, lumaH - 1)
-        val r = (box[2] * lumaW).toInt().coerceIn(l + 1, lumaW)
-        val b = (box[3] * lumaH).toInt().coerceIn(t + 1, lumaH)
-        var sum = 0L
-        var count = 0
-        var y = 0
-        while (y < lumaH) {
-            var x = 0
-            while (x < lumaW) {
-                val hit = x in l until r && y in t until b
-                if (hit == inside) {
-                    sum += lumaOf(lumaPixels[y * lumaW + x])
-                    count++
-                }
-                x += 2
-            }
-            y += 2
-        }
-        return if (count == 0) null else sum.toFloat() / count
-    }
-
-    private fun average(from: Int, until: Int): Float {
-        var sum = 0L
-        for (i in from until until) sum += lumaOf(lumaPixels[i])
-        return sum.toFloat() / (until - from).coerceAtLeast(1)
-    }
-
-    private fun lumaOf(p: Int): Int {
-        val r = (p shr 16) and 0xFF
-        val g = (p shr 8) and 0xFF
-        val b = p and 0xFF
-        return (r * 299 + g * 587 + b * 114) / 1000
     }
 
     private fun onPose(landmarks: List<Lm>?) {
@@ -377,7 +484,7 @@ class MainActivity : AppCompatActivity() {
         val cam = cameraController ?: return
 
         val zoom = s.suggestedZoom
-        val ev = s.suggestedEvIndex
+        val ev = lastAdvice?.ev ?: s.suggestedEvIndex
 
         if (zoom == null && (ev == null || ev == 0)) {
             toast("当前不需要调整参数")
@@ -426,7 +533,11 @@ class MainActivity : AppCompatActivity() {
         val state = lastState
         cam.takePicture(
             onJpeg = { bytes ->
-                session?.saveShot(bytes, state) { msg ->
+                val advice = lastAdvice
+                val cache = cacheDir
+                session?.saveShot(bytes, state, sceneExtra(advice), { raw ->
+                    if (advice == null) raw else LookProcessor.apply(raw, advice, cache)
+                }) { msg ->
                     capturing = false
                     btnShutter.isEnabled = true
                     toast(msg)
@@ -520,6 +631,7 @@ class MainActivity : AppCompatActivity() {
                 session?.sessionId ?: "-"
             )
         )
+        sb.append(lastAdvice?.let { SceneLook.describe(it) } ?: "场景 —").append('\n')
         sb.append(
             String.format(
                 Locale.US,
@@ -550,10 +662,36 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    private fun sceneExtra(advice: SceneAdvice?): Map<String, String> {
+        val look = advice ?: return emptyMap()
+        return mapOf(
+            "scene" to look.kind.name,
+            "awb" to look.awb.name,
+            "contrast" to fmtKnob(look.contrast),
+            "saturation" to fmtKnob(look.saturation),
+            "brightness" to fmtKnob(look.brightness),
+            "sceneEv" to look.ev.toString()
+        )
+    }
+
+    private fun fmtKnob(v: Float): String = String.format(Locale.US, "%.2f", v)
+
+    private class Accum {
+        var n = 0
+        var luma = 0L
+        var lumaSq = 0L
+        var sat = 0f
+        var warm = 0
+        var green = 0
+        var hi = 0
+    }
+
     companion object {
         private const val TAG = "POC"
         private const val REQ_CAMERA = 1001
         private const val SEG_INTERVAL = 4
         private const val LUMA_INTERVAL = 10
+        private const val SCENE_STABLE = 4
+        private const val SCENE_HOLD_MS = 500L
     }
 }

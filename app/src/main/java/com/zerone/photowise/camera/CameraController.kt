@@ -5,10 +5,14 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Rect
+import android.hardware.camera2.CaptureRequest
 import android.util.Size
 import android.view.Surface
+import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
@@ -20,8 +24,10 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
+import com.zerone.photowise.guidance.AwbMode
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import kotlin.math.max
 
 /**
  * CameraX 封装：预览 + 逐帧分析 + 变焦/曝光控制。
@@ -38,6 +44,7 @@ class CameraController(
     private val onFrame: (Bitmap) -> Unit
 ) {
     private val executor: ExecutorService = Executors.newSingleThreadExecutor()
+    @Volatile
     private var camera: Camera? = null
     private var analysis: ImageAnalysis? = null
     private var imageCapture: ImageCapture? = null
@@ -234,6 +241,80 @@ class CameraController(
         ContextCompat.getMainExecutor(context).execute {
             runCatching { c.cameraControl.setExposureCompensationIndex(target) }
         }
+    }
+
+    fun isReady(): Boolean = camera != null
+
+    fun previewReady(): Boolean = previewView.width > 1 && previewView.height > 1
+
+    /** 曝光和白平衡。测光点另走 [meterFace]，避免预览还没布局好时丢掉脸的位置。 */
+    fun setScene(ev: Int, awb: AwbMode) {
+        val c = camera ?: return
+        val target = ev.coerceIn(exposureMin, exposureMax)
+        ContextCompat.getMainExecutor(context).execute {
+            runCatching { c.cameraControl.setExposureCompensationIndex(target) }
+            runCatching { applyAwb(c, awb) }
+        }
+    }
+
+    /** nx、ny 是分析帧上的归一化坐标，按预览的居中裁切换算到画面上。 */
+    fun meterFace(nx: Float, ny: Float) {
+        val c = camera ?: return
+        ContextCompat.getMainExecutor(context).execute {
+            runCatching { meter(c, nx, ny) }
+        }
+    }
+
+    fun clearMetering() {
+        val c = camera ?: return
+        ContextCompat.getMainExecutor(context).execute {
+            runCatching { c.cameraControl.cancelFocusAndMetering() }
+        }
+    }
+
+    private fun applyAwb(camera: Camera, mode: AwbMode) {
+        val request = when (mode) {
+            AwbMode.AUTO -> CaptureRequest.CONTROL_AWB_MODE_AUTO
+            AwbMode.DAYLIGHT -> CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT
+            AwbMode.CLOUDY -> CaptureRequest.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT
+            AwbMode.INCANDESCENT -> CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT
+        }
+        val options = CaptureRequestOptions.Builder()
+            .setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, request)
+            .build()
+        Camera2CameraControl.from(camera.cameraControl).captureRequestOptions = options
+    }
+
+    private fun meter(camera: Camera, nx: Float, ny: Float) {
+        val vw = previewView.width
+        val vh = previewView.height
+        if (vw <= 1 || vh <= 1) return
+        val iw = frameWidth
+        val ih = frameHeight
+        val vx: Float
+        val vy: Float
+        if (iw <= 0 || ih <= 0) {
+            vx = nx * vw
+            vy = ny * vh
+        } else {
+            val scale = max(vw.toFloat() / iw, vh.toFloat() / ih)
+            val dw = iw * scale
+            val dh = ih * scale
+            val ox = (vw - dw) / 2f
+            val oy = (vh - dh) / 2f
+            vx = ox + nx * dw
+            vy = oy + ny * dh
+        }
+        val point = previewView.meteringPointFactory.createPoint(
+            vx.coerceIn(0f, vw - 1f),
+            vy.coerceIn(0f, vh - 1f),
+            0.2f
+        )
+        val action = FocusMeteringAction.Builder(
+            point,
+            FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+        ).disableAutoCancel().build()
+        camera.cameraControl.startFocusAndMetering(action)
     }
 
     fun stop() {

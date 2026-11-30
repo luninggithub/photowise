@@ -60,18 +60,26 @@ class SessionStore(context: Context) {
         write(type, state, extra)
     }
 
-    fun saveShot(jpeg: ByteArray, state: GuidanceState?, onDone: (String) -> Unit) {
+    fun saveShot(
+        jpeg: ByteArray,
+        state: GuidanceState?,
+        extra: Map<String, String> = emptyMap(),
+        transform: (ByteArray) -> ByteArray = { it },
+        onDone: (String) -> Unit
+    ) {
         io.execute {
+            val out = runCatching { transform(jpeg) }.getOrDefault(jpeg)
             val n = ++shotIndex
             val name = "shot_%03d.jpg".format(Locale.US, n)
             val photo = File(dir, "shots/$name")
-            runCatching { photo.writeBytes(jpeg) }
-            val gallery = runCatching { publishToGallery(name, jpeg) }.getOrElse { it.message ?: "gallery failed" }
+            runCatching { photo.writeBytes(out) }
+            val gallery = runCatching { publishToGallery(name, out) }.getOrElse { it.message ?: "gallery failed" }
             val side = linkedMapOf(
                 "file" to "shots/$name",
-                "bytes" to jpeg.size.toString(),
+                "bytes" to out.size.toString(),
                 "gallery" to gallery
             )
+            side.putAll(extra)
             write("shot", state, side)
             File(dir, "shots/${name.removeSuffix(".jpg")}.json").writeText(snapshot("shot", state, side))
             val msg = "已保存 ${photo.name}"
